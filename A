@@ -1,0 +1,589 @@
+--[[
+    VOID FOLLOW SYSTEM v1.0
+    Sistema avançado de acompanhamento de jogadores (client-side / executor)
+]]
+
+-- ============================================================
+-- [0] LIMPEZA DE INSTÂNCIAS ANTIGAS
+-- ============================================================
+do
+    local function tryDestroy(parent)
+        if not parent then return end
+        local ok, old = pcall(function() return parent:FindFirstChild("VoidFollowSystem") end)
+        if ok and old then old:Destroy() end
+    end
+    pcall(function() tryDestroy(game:GetService("CoreGui")) end)
+    pcall(function() tryDestroy(game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")) end)
+    if gethui then pcall(function() tryDestroy(gethui()) end) end
+end
+
+-- ============================================================
+-- [1] SERVIÇOS
+-- ============================================================
+local Players     = game:GetService("Players")
+local RunService  = game:GetService("RunService")
+local TweenService= game:GetService("TweenService")
+local UIS         = game:GetService("UserInputService")
+local Workspace   = game:GetService("Workspace")
+local TextService = game:GetService("TextService")
+
+local LP     = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- ============================================================
+-- [2] CONFIGURAÇÕES GERAIS
+-- ============================================================
+local C = {
+    Colors = {
+        Bg          = Color3.fromRGB(10, 10, 12),
+        Surface     = Color3.fromRGB(18, 18, 22),
+        Surface2    = Color3.fromRGB(26, 26, 32),
+        Surface3    = Color3.fromRGB(38, 38, 48),
+        Accent      = Color3.fromRGB(230, 25, 45),
+        AccentLight = Color3.fromRGB(255, 65, 85),
+        AccentGlow  = Color3.fromRGB(120, 15, 25),
+        Text        = Color3.fromRGB(245, 245, 250),
+        TextDim     = Color3.fromRGB(155, 155, 165),
+        TextDim2    = Color3.fromRGB(110, 110, 125),
+        Border      = Color3.fromRGB(45, 45, 55),
+        Success     = Color3.fromRGB(60, 200, 110),
+    },
+    Fonts = {
+        Bold    = Enum.Font.GothamBold,
+        Medium  = Enum.Font.GothamMedium,
+        Regular = Enum.Font.Gotham,
+    },
+    K = {
+        Safety          = 3,
+        MinDistance     = 1,
+        MaxDistance     = 15,
+        DefaultDistance = 6,
+        MinSpeed        = 4,
+        MaxSpeed        = 60,
+        DefaultSpeed    = 16,
+        MinInterval     = 0,
+        MaxInterval     = 1.5,
+        DefaultInterval = 0,
+        LoadingDuration = 2.2,
+    },
+}
+
+-- ============================================================
+-- [3] ESTADO GLOBAL
+-- ============================================================
+local S = {
+    FollowActive       = false,
+    SelectedPlayer     = nil,
+    SelectedCharacter  = nil,
+    SelectedHumanoid   = nil,
+    LocalCharacter     = nil,
+    LocalHumanoid      = nil,
+    LocalRoot          = nil,
+    SavedWalkSpeed     = nil,
+    SavedAutoRotate    = nil,
+    OscStart           = nil,
+    LastLook           = nil,
+    Distance           = C.K.DefaultDistance,
+    Speed              = C.K.DefaultSpeed,
+    Interval           = C.K.DefaultInterval,
+    Minimized          = true,
+    SelectionOpen      = false,
+    Cards              = {},
+    AllConns           = {},
+    SelectedCharConn   = nil,
+    Highlight          = nil,
+    CompactSwitch      = nil,
+    MainSwitch         = nil,
+    DistanceSlider     = nil,
+    SpeedSlider        = nil,
+    IntervalSlider     = nil,
+}
+
+local function trackConn(conn)
+    table.insert(S.AllConns, conn)
+    return conn
+end
+
+-- ============================================================
+-- [4] UTILITÁRIOS DE UI
+-- ============================================================
+local function new(class, props)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do
+        if k ~= "Parent" then o[k] = v end
+    end
+    if props and props.Parent then o.Parent = props.Parent end
+    return o
+end
+
+local function corner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = radius or UDim.new(0, 8)
+    c.Parent = parent
+    return c
+end
+
+local function stroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color          = color or C.Colors.Border
+    s.Thickness      = thickness or 1
+    s.Transparency   = transparency or 0
+    s.ApplyStrokeMode= Enum.ApplyStrokeMode.Border
+    s.Parent         = parent
+    return s
+end
+
+local function avatarUrl(userId)
+    return string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", userId)
+end
+
+local function getGuiParent()
+    if gethui then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then return cg end
+    return LP:WaitForChild("PlayerGui")
+end
+
+-- ============================================================
+-- [5] TAMANHOS RESPONSIVOS
+-- ============================================================
+local vp = (Camera and Camera.ViewportSize) or Vector2.new(1024, 768)
+local WIN_W       = math.min(340, vp.X - 24)
+local WIN_H       = math.min(540, vp.Y - 60)
+local COMPACT_W   = math.min(280, vp.X - 24)
+local COMPACT_H   = 68
+
+-- ============================================================
+-- [6] SCREENGUI + TOASTS
+-- ============================================================
+local gui = new("ScreenGui", {
+    Name            = "VoidFollowSystem",
+    ResetOnSpawn    = false,
+    IgnoreGuiInset  = true,
+    ZIndexBehavior  = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder    = 999,
+    Parent          = getGuiParent(),
+})
+
+local ToastFrame = new("Frame", {
+    Name = "Toasts",
+    Size = UDim2.fromScale(1, 1),
+    BackgroundTransparency = 1,
+    ZIndex = 500,
+    Parent = gui,
+})
+
+-- ============================================================
+-- [7] EFEITO DE RIPPLE (clique/toque na coordenada exata)
+-- ============================================================
+local function createRipple(button, x, y)
+    local clip = button:FindFirstChild("__rippleClip")
+    if not clip then
+        clip = new("Frame", {
+            Name = "__rippleClip",
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            ClipsDescendants = true,
+            ZIndex = (button.ZIndex or 1) + 40,
+            Parent = button,
+        })
+        local btnCorner = button:FindFirstChildOfClass("UICorner")
+        local cc = Instance.new("UICorner")
+        cc.CornerRadius = btnCorner and btnCorner.CornerRadius or UDim.new(0, 8)
+        cc.Parent = clip
+    end
+
+    local ripple = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position    = UDim2.fromOffset(x, y),
+        Size        = UDim2.fromOffset(0, 0),
+        BackgroundColor3 = C.Colors.AccentLight,
+        BackgroundTransparency = 0.35,
+        BorderSizePixel = 0,
+        ZIndex      = clip.ZIndex,
+        Parent      = clip,
+    })
+    corner(ripple, UDim.new(1, 0))
+
+    local maxDim = math.max(button.AbsoluteSize.X, button.AbsoluteSize.Y) * 1.6
+    TweenService:Create(ripple, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(maxDim, maxDim),
+        BackgroundTransparency = 1,
+    }):Play()
+
+    task.delay(0.6, function()
+        if ripple and ripple.Parent then ripple:Destroy() end
+    end)
+end
+
+local function attachRipple(button)
+    trackConn(button.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            local ap = button.AbsolutePosition
+            local as = button.AbsoluteSize
+            local px = math.clamp(input.Position.X - ap.X, 0, as.X)
+            local py = math.clamp(input.Position.Y - ap.Y, 0, as.Y)
+            createRipple(button, px, py)
+        end
+    end))
+end
+
+-- ============================================================
+-- [8] TOAST (feedback)
+-- ============================================================
+local function showToast(text, duration)
+    duration = duration or 2
+    local tSize = TextService:GetTextSize(text, 12, C.Fonts.Medium, Vector2.new(400, 60))
+    local targetW = tSize.X + 40
+
+    local toast = new("Frame", {
+        Size = UDim2.fromOffset(0, 34),
+        Position = UDim2.new(0.5, 0, 0, 22),
+        AnchorPoint = Vector2.new(0.5, 0),
+        BackgroundColor3 = C.Colors.Surface2,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        Parent = ToastFrame,
+    })
+    corner(toast, UDim.new(1, 0))
+    stroke(toast, C.Colors.Accent, 1, 0.55)
+
+    local lbl = new("TextLabel", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Medium,
+        Text = text,
+        TextColor3 = C.Colors.Text,
+        TextSize = 12,
+        TextTransparency = 0,
+        Parent = toast,
+    })
+
+    TweenService:Create(toast, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(targetW, 34),
+    }):Play()
+
+    task.delay(duration, function()
+        if toast and toast.Parent then
+            TweenService:Create(toast, TweenInfo.new(0.3), {
+                BackgroundTransparency = 1,
+                Size = UDim2.fromOffset(0, 34),
+            }):Play()
+            TweenService:Create(lbl, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+            task.delay(0.35, function() if toast then toast:Destroy() end end)
+        end
+    end)
+end
+
+-- ============================================================
+-- [9] TELA DE CARREGAMENTO
+-- ============================================================
+do
+    local Loading = new("Frame", {
+        Name = "Loading",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = C.Colors.Bg,
+        BorderSizePixel = 0,
+        ZIndex = 1000,
+        Parent = gui,
+    })
+
+    new("UIGradient", {
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 5, 9)),
+            ColorSequenceKeypoint.new(0.5, C.Colors.Bg),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 5, 9)),
+        }),
+        Rotation = 90,
+        Parent = Loading,
+    })
+
+    -- Partículas
+    for i = 1, 16 do
+        local p = new("Frame", {
+            Size = UDim2.fromOffset(math.random(2, 5), math.random(2, 5)),
+            Position = UDim2.fromScale(math.random(), math.random()),
+            BackgroundColor3 = C.Colors.Accent,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = 1001,
+            Parent = Loading,
+        })
+        corner(p, UDim.new(1, 0))
+        task.spawn(function()
+            while p and p.Parent do
+                p.Position = UDim2.fromScale(math.random(), math.random())
+                p.BackgroundTransparency = 1
+                local dur = 1.4 + math.random()
+                TweenService:Create(p, TweenInfo.new(dur/2, Enum.EasingStyle.Sine), {
+                    BackgroundTransparency = 0.35,
+                    Position = p.Position - UDim2.fromScale(0, 0.18),
+                }):Play()
+                task.wait(dur/2)
+                if not p.Parent then break end
+                TweenService:Create(p, TweenInfo.new(dur/2, Enum.EasingStyle.Sine), {
+                    BackgroundTransparency = 1,
+                    Position = p.Position - UDim2.fromScale(0, 0.14),
+                }):Play()
+                task.wait(dur/2)
+            end
+        end)
+    end
+
+    local content = new("Frame", {
+        Size = UDim2.fromOffset(340, 200),
+        Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        BackgroundTransparency = 1,
+        ZIndex = 1002,
+        Parent = Loading,
+    })
+
+    local titleShadow = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 54),
+        Position = UDim2.fromOffset(2, 22),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Bold,
+        Text = "VOID FOLLOW SYSTEM",
+        TextColor3 = C.Colors.AccentGlow,
+        TextSize = 30,
+        TextTransparency = 1,
+        Parent = content,
+    })
+    local title = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 54),
+        Position = UDim2.fromOffset(0, 20),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Bold,
+        Text = "VOID FOLLOW SYSTEM",
+        TextColor3 = C.Colors.Text,
+        TextSize = 30,
+        TextTransparency = 1,
+        Parent = content,
+    })
+    local subtitle = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18),
+        Position = UDim2.fromOffset(0, 80),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Medium,
+        Text = "SISTEMA DE ACOMPANHAMENTO",
+        TextColor3 = C.Colors.Accent,
+        TextSize = 11,
+        TextTransparency = 1,
+        Parent = content,
+    })
+
+    local barBg = new("Frame", {
+        Size = UDim2.fromOffset(240, 4),
+        Position = UDim2.new(0.5, 0, 0, 128),
+        AnchorPoint = Vector2.new(0.5, 0),
+        BackgroundColor3 = C.Colors.Surface3,
+        BorderSizePixel = 0,
+        Parent = content,
+    })
+    corner(barBg, UDim.new(1, 0))
+
+    local barFill = new("Frame", {
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = C.Colors.Accent,
+        BorderSizePixel = 0,
+        Parent = barBg,
+    })
+    corner(barFill, UDim.new(1, 0))
+
+    local pctLbl = new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 18),
+        Position = UDim2.new(0.5, 0, 0, 142),
+        AnchorPoint = Vector2.new(0.5, 0),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Medium,
+        Text = "0%",
+        TextColor3 = C.Colors.TextDim,
+        TextSize = 11,
+        TextTransparency = 1,
+        Parent = content,
+    })
+
+    task.spawn(function()
+        task.wait(0.05)
+        TweenService:Create(title, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextTransparency = 0 }):Play()
+        TweenService:Create(titleShadow, TweenInfo.new(0.6), { TextTransparency = 0.7 }):Play()
+        TweenService:Create(subtitle, TweenInfo.new(0.6), { TextTransparency = 0 }):Play()
+        TweenService:Create(pctLbl, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
+    end)
+
+    task.spawn(function()
+        task.wait(0.35)
+        local total = C.K.LoadingDuration - 0.35
+        local steps = 40
+        for i = 1, steps do
+            local pct = i / steps
+            local eased = TweenService:GetValue(pct, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+            TweenService:Create(barFill, TweenInfo.new(total/steps, Enum.EasingStyle.Linear), {
+                Size = UDim2.new(eased, 0, 1, 0),
+            }):Play()
+            pctLbl.Text = string.format("%d%%", math.floor(eased * 100))
+            task.wait(total/steps)
+        end
+        task.wait(0.2)
+        TweenService:Create(Loading, TweenInfo.new(0.5), { BackgroundTransparency = 1 }):Play()
+        for _, obj in ipairs({title, titleShadow, subtitle, pctLbl}) do
+            TweenService:Create(obj, TweenInfo.new(0.35), { TextTransparency = 1 }):Play()
+        end
+        TweenService:Create(barBg, TweenInfo.new(0.35), { BackgroundTransparency = 1 }):Play()
+        TweenService:Create(barFill, TweenInfo.new(0.35), { BackgroundTransparency = 1 }):Play()
+        task.wait(0.55)
+        Loading:Destroy()
+    end)
+end
+
+-- ============================================================
+-- [10] COMPONENTE: SWITCH
+-- ============================================================
+local function createSwitch(initial, onChange)
+    local track = new("Frame", {
+        Size = UDim2.fromOffset(44, 24),
+        BackgroundColor3 = initial and C.Colors.Accent or C.Colors.Surface3,
+        BorderSizePixel = 0,
+    })
+    corner(track, UDim.new(1, 0))
+
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(18, 18),
+        Position = initial and UDim2.new(1, -21, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+        AnchorPoint = Vector2.new(0, 0.5),
+        BackgroundColor3 = C.Colors.Text,
+        BorderSizePixel = 0,
+        Parent = track,
+    })
+    corner(knob, UDim.new(1, 0))
+
+    local state = initial
+    local busy  = false
+
+    local function refresh(animate)
+        local targetPos = state and UDim2.new(1, -21, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+        local targetCol = state and C.Colors.Accent or C.Colors.Surface3
+        if animate then
+            TweenService:Create(knob,  TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Position = targetPos}):Play()
+            TweenService:Create(track, TweenInfo.new(0.25), {BackgroundColor3 = targetCol}):Play()
+        else
+            knob.Position = targetPos
+            track.BackgroundColor3 = targetCol
+        end
+    end
+
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if busy then return end
+        state = not state
+        refresh(true)
+        if onChange then
+            busy = true
+            local ok = onChange(state)
+            busy = false
+            if ok == false then
+                state = not state
+                refresh(true)
+            end
+        end
+    end)
+
+    return {
+        Track    = track,
+        GetState = function() return state end,
+        SetState = function(v)
+            if state ~= v then
+                state = v
+                refresh(true)
+            end
+        end,
+    }
+end
+
+-- ============================================================
+-- [11] COMPONENTE: SLIDER
+-- ============================================================
+local function createSlider(opts)
+    local container = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 46),
+        BackgroundTransparency = 1,
+    })
+
+    new("TextLabel", {
+        Size = UDim2.new(1, -60, 0, 16),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Medium,
+        Text = opts.Label,
+        TextColor3 = C.Colors.Text,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = container,
+    })
+
+    local valLbl = new("TextLabel", {
+        Size = UDim2.fromOffset(60, 16),
+        Position = UDim2.new(1, -60, 0, 0),
+        BackgroundTransparency = 1,
+        Font = C.Fonts.Bold,
+        Text = opts.Format(opts.Default),
+        TextColor3 = C.Colors.Accent,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        Parent = container,
+    })
+
+    local trackBg = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 4),
+        Position = UDim2.new(0, 0, 0, 30),
+        BackgroundColor3 = C.Colors.Surface3,
+        BorderSizePixel = 0,
+        Parent = container,
+    })
+    corner(trackBg, UDim.new(1, 0))
+
+    local fill = new("Frame", {
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = C.Colors.Accent,
+        BorderSizePixel = 0,
+        Parent = trackBg,
+    })
+    corner(fill, UDim.new(1, 0))
+
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(16, 16),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0, 0, 0.5, 0),
+        BackgroundColor3 = C.Colors.Text,
+        BorderSizePixel = 0,
+        Parent = trackBg,
+    })
+    corner(knob, UDim.new(1, 0))
+    stroke(knob, C.Colors.Accent, 2, 0)
+
+    local hit = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 24),
+        Position = UDim2.new(0, 0, 0, 20),
+        BackgroundTransparency = 1,
+        Parent = container,
+    })
+
+    local value = opts.Default
+    local function setValue(v, fire)
+        v = math.clamp(v, opts.Min, opts.Max)
+        value = v
+        local alpha = (v - opts.Min) / (opts.Max - opts.Min)
+        fill.Size = UDim2.new(alpha, 0, 1, 0)
+        knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+        valLbl.Text = opts.Format(v)
+        if fire and opts.OnChange then opts.OnChange(v) end
+    end
+
+    local dragging = false
+    local function updateFromX(x)
+        local re
